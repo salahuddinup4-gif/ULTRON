@@ -1,0 +1,208 @@
+name: Build Ultron
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write the app
+        run: |
+          mkdir -p src/main/java/com/example/ultron
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'ultron'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.ultron'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.ultron'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application android:label="Ultron" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/example/ultron/MainActivity.java <<'EOF'
+          package com.example.ultron;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract.CommonDataKinds.Phone;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.text.DateFormat;
+          import java.util.*;
+          import java.util.regex.*;
+
+          public class MainActivity extends Activity {
+              private TextToSpeech voice;
+              private TextView screen;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setGravity(Gravity.CENTER);
+                  layout.setPadding(48, 48, 48, 48);
+                  screen = new TextView(this);
+                  screen.setTextSize(22);
+                  screen.setGravity(Gravity.CENTER);
+                  screen.setText("Tap and speak.");
+                  Button talk = new Button(this);
+                  talk.setText("TALK");
+                  talk.setTextSize(28);
+                  talk.setOnClickListener(v -> listen());
+                  layout.addView(screen);
+                  layout.addView(talk);
+                  setContentView(layout);
+
+                  voice = new TextToSpeech(this, status -> {
+                      if (status == TextToSpeech.SUCCESS) {
+                          voice.setLanguage(Locale.US);
+                          voice.setPitch(0.5f);
+                          voice.setSpeechRate(0.85f);
+                      }
+                  });
+                  requestPermissions(new String[]{android.Manifest.permission.READ_CONTACTS}, 1);
+              }
+
+              private void listen() {
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  try { startActivityForResult(i, 2); }
+                  catch (ActivityNotFoundException e) { say("Speech recognition is not available."); }
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (request != 2 || result != RESULT_OK || data == null) return;
+                  ArrayList<String> words = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                  if (words != null && !words.isEmpty()) run(words.get(0).toLowerCase(Locale.US));
+              }
+
+              private void run(String c) {
+                  try {
+                      if (c.startsWith("open ")) open(c.substring(5).trim());
+                      else if (c.startsWith("call ")) call(c.substring(5).trim());
+                      else if (c.contains("timer")) timer(c);
+                      else if (c.contains("alarm")) alarm(c);
+                      else if (c.startsWith("search ")) {
+                          say("Searching.");
+                          startActivity(new Intent(Intent.ACTION_VIEW,
+                              Uri.parse("https://www.google.com/search?q=" + Uri.encode(c.substring(7)))));
+                      }
+                      else if (c.contains("time")) say("It is " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date()));
+                      else say("I do not know that command yet.");
+                  } catch (Exception e) {
+                      say("I could not do that.");
+                  }
+              }
+
+              private void open(String name) {
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (ResolveInfo app : getPackageManager().queryIntentActivities(q, 0)) {
+                      if (app.loadLabel(getPackageManager()).toString().equalsIgnoreCase(name)) {
+                          say("Opening " + name);
+                          startActivity(getPackageManager().getLaunchIntentForPackage(app.activityInfo.packageName));
+                          return;
+                      }
+                  }
+                  say("I cannot find " + name);
+              }
+
+              private void call(String name) {
+                  try (Cursor r = getContentResolver().query(Phone.CONTENT_URI, new String[]{Phone.NUMBER},
+                          Phone.DISPLAY_NAME + " LIKE ?", new String[]{"%" + name + "%"}, null)) {
+                      if (r != null && r.moveToFirst()) {
+                          say("Calling " + name + ". Press the call button.");
+                          startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(r.getString(0)))));
+                      } else say("No contact named " + name);
+                  }
+              }
+
+              private void timer(String c) {
+                  Matcher m = Pattern.compile("(\\d+)\\s*(second|minute|hour)").matcher(c);
+                  if (!m.find()) { say("Say a number, such as 5 minutes."); return; }
+                  int unit = m.group(2).equals("hour") ? 3600 : m.group(2).equals("minute") ? 60 : 1;
+                  say("Timer set.");
+                  startActivity(new Intent(AlarmClock.ACTION_SET_TIMER)
+                      .putExtra(AlarmClock.EXTRA_LENGTH, Integer.parseInt(m.group(1)) * unit)
+                      .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+              }
+
+              private void alarm(String c) {
+                  Matcher m = Pattern.compile("(\\d{1,2})(?:[: ]?(\\d{2}))?\\s*(a\\.?m|p\\.?m)?").matcher(c);
+                  if (!m.find()) { say("Say a time, such as 7 30 a m."); return; }
+                  int hour = Integer.parseInt(m.group(1));
+                  int minute = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+                  if (m.group(3) != null) hour = hour % 12 + (m.group(3).startsWith("p") ? 12 : 0);
+                  say("Alarm set for " + hour + ":" + String.format(Locale.US, "%02d", minute));
+                  startActivity(new Intent(AlarmClock.ACTION_SET_ALARM)
+                      .putExtra(AlarmClock.EXTRA_HOUR, hour)
+                      .putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                      .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+              }
+
+              private void say(String text) {
+                  screen.setText(text);
+                  voice.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u");
+              }
+
+              @Override
+              protected void onDestroy() {
+                  voice.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultron-apk
+          path: build/outputs/apk/debug/*.apk
